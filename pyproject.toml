@@ -1,0 +1,81 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mmwave-elder-care"
+version = "0.1.0"
+description = "Privacy-first elder care monitoring hub using mmWave radar and acoustic sensors"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Walker Kirkpatrick", email = "drwjkirkpatrick@gmail.com"}
+]
+keywords = ["elder-care", "mmwave", "privacy", "iot", "raspberry-pi", "kenya"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Healthcare Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Home Automation",
+]
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "jinja2>=3.1",
+    "pydantic>=2.6",
+    "pydantic-settings>=2.1",
+    "sqlalchemy>=2.0",
+    "aiosqlite>=0.19",
+    "africastalking>=1.2",
+    "httpx>=0.26",
+    "python-multipart>=0.0.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "pytest-asyncio>=0.21",
+    "pytest-cov>=4.1",
+    "black>=23.12",
+    "ruff>=0.1.9",
+    "mypy>=1.7",
+]
+pi = [
+    "RPi.GPIO>=0.7; platform_machine=='aarch64' or platform_machine=='armv7l'",
+    "spidev>=3.6; platform_machine=='aarch64' or platform_machine=='armv7l'",
+    "pyserial>=3.5",
+    "sounddevice>=0.4",
+    "numpy>=1.24",
+]
+
+[project.scripts]
+mmwave-elder-care = "mmwave_elder_care.hub.main:main"
+mmwave-calibrate = "mmwave_elder_care.utils.calibrate:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mmwave_elder_care*"]
+
+[tool.black]
+line-length = 88
+target-version = ["py310"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-v --tb=short"

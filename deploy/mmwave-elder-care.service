@@ -1,0 +1,19 @@
+[Unit]
+Description=mmWave Elder Care Monitoring Hub
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/mmwave-elder-care
+Environment="PYTHONUNBUFFERED=1"
+EnvironmentFile=/home/pi/mmwave-elder-care/.env
+ExecStart=/home/pi/mmwave-elder-care/.venv/bin/python -m mmwave_elder_care.hub.main --daemon
+ExecStop=/bin/kill -TERM $MAINPID
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
