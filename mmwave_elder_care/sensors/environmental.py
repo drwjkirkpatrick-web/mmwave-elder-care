@@ -47,6 +47,7 @@ TEACHING NOTES
 
 import asyncio
 import math
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -104,6 +105,12 @@ class MQSensor(BaseSensor):
         name: Optional[str] = None,
         ro_resistance: float = 10.0,  # Ro in clean air (kΩ)
         rl_load: float = 10.0,        # Load resistor (kΩ)
+        # Improvement 27: Rate-of-change detection
+        roc_window_s: float = 300.0,   # 5-minute rolling window
+        roc_threshold_ppm_per_min: float = 5.0,  # Alert on sustained rise
+        # Improvement 28: Temperature/humidity compensation
+        temp_ref_c: float = 20.0,      # Reference temp for calibration
+        humid_ref_pct: float = 65.0,   # Reference humidity for calibration
     ) -> None:
         self.gas_name = gas_name
         self.adc_channel = adc_channel
@@ -113,6 +120,15 @@ class MQSensor(BaseSensor):
         self.rl = rl_load
         self._adc: Optional[Any] = None
         self._spi: Optional[Any] = None
+        # Improvement 27: Rolling PPM history for rate-of-change
+        self._ppm_history: deque[tuple[datetime, float]] = deque(maxlen=300)
+        self._roc_window_s = roc_window_s
+        self._roc_threshold = roc_threshold_ppm_per_min
+        # Improvement 28: Compensation parameters
+        self._temp_ref = temp_ref_c
+        self._humid_ref = humid_ref_pct
+        self._ambient_temp_c: Optional[float] = None
+        self._ambient_humid_pct: Optional[float] = None
 
         name = name or f"{gas_name}_sensor"
         metadata = SensorMetadata(
@@ -151,7 +167,15 @@ class MQSensor(BaseSensor):
         self._initialized = True
 
     async def read(self) -> SensorReading:
-        """Read ADC and compute gas concentration estimate."""
+        """Read ADC and compute gas concentration estimate.
+
+        IMPROVEMENTS 27-28:
+          27. Rate-of-change detection: tracks PPM slope over a rolling
+              window and alerts on sustained upward trends even below
+              the absolute threshold.
+          28. Temperature/humidity compensation: adjusts Rs based on
+              ambient conditions if a DHT22/DHT11 sensor provides data.
+        """
         if not self._initialized:
             raise SensorError("MQSensor not initialized")
 
@@ -159,9 +183,21 @@ class MQSensor(BaseSensor):
             adc_raw = await self._read_adc()
             voltage = (adc_raw / 1023.0) * 3.3 if self.adc_type == "mcp3008" else (adc_raw / 32767.0) * 4.096
             rs = self._calculate_rs(voltage)
+
+            # Improvement 28: Temperature/humidity compensation
+            rs = self._apply_compensation(rs)
+
             ppm = self._calculate_ppm(rs)
             threshold = self.SAFETY_THRESHOLDS.get(self.gas_name, 1000.0)
             alert = ppm >= threshold
+
+            # Improvement 27: Rate-of-change detection
+            now = datetime.now(timezone.utc)
+            self._ppm_history.append((now, ppm))
+            roc_alert, roc_ppm_per_min = self._check_rate_of_change(now)
+            if roc_alert and not alert:
+                alert = True  # Promote to alert if trend is dangerous
+
         except Exception as exc:
             self._status = SensorStatus.DEGRADED
             raise SensorError(f"MQ read failed: {exc}")
@@ -179,6 +215,13 @@ class MQSensor(BaseSensor):
                 "threshold_ppm": threshold,
                 "alert_triggered": alert,
                 "ro_kohm": self.ro,
+                # Improvement 27: Rate-of-change
+                "roc_ppm_per_min": round(roc_ppm_per_min, 2),
+                "roc_alert": roc_alert,
+                # Improvement 28: Compensation
+                "compensated": self._ambient_temp_c is not None,
+                "ambient_temp_c": self._ambient_temp_c,
+                "ambient_humid_pct": self._ambient_humid_pct,
             },
         )
         self._last_reading = reading
@@ -313,6 +356,99 @@ class MQSensor(BaseSensor):
         return max(0.0, ppm)
 
 
+    # ── Improvement 27: Rate-of-Change Detection ───────────────────────────
+    def _check_rate_of_change(self, now: datetime) -> tuple[bool, float]:
+        """
+        Improvement 27: Detect sustained PPM rise even below threshold.
+
+        Gradual CO buildup over hours is as dangerous as a sudden spike.
+        We compute the slope (ppm/minute) over the rolling window and
+        alert if it consistently exceeds the threshold.
+
+        Teaching notes:
+            - Slope = (ppm_now - ppm_oldest) / (time_delta_minutes)
+            - We use a simple linear slope, not regression, for speed
+            - A rate of 5 ppm/min for CO means 300 ppm/hour — dangerous
+        """
+        if len(self._ppm_history) < 2:
+            return False, 0.0
+
+        # Prune old entries outside the window
+        cutoff = now - timedelta(seconds=self._roc_window_s)
+        while self._ppm_history and self._ppm_history[0][0] < cutoff:
+            self._ppm_history.popleft()
+
+        if len(self._ppm_history) < 2:
+            return False, 0.0
+
+        oldest_ts, oldest_ppm = self._ppm_history[0]
+        newest_ts, newest_ppm = self._ppm_history[-1]
+
+        time_delta_min = (newest_ts - oldest_ts).total_seconds() / 60.0
+        if time_delta_min < 0.1:  # Need at least 6 seconds of data
+            return False, 0.0
+
+        slope = (newest_ppm - oldest_ppm) / time_delta_min
+
+        # Alert only on rising trends
+        roc_alert = slope >= self._roc_threshold
+        return roc_alert, slope
+
+    def update_ambient_conditions(self, temp_c: float, humid_pct: float) -> None:
+        """
+        Improvement 28: Provide ambient temperature and humidity for
+        sensor compensation.
+
+        Call this from a DHT22/DHT11 sensor reading to update the
+        compensation parameters. The next read() will use these values.
+
+        Teaching notes:
+            - MQ sensor resistance (Rs) varies with temperature and humidity
+            - The datasheet provides a compensation curve (usually Rs/Ro
+              vs temperature at constant gas concentration)
+            - We use a simplified linear approximation
+        """
+        self._ambient_temp_c = temp_c
+        self._ambient_humid_pct = humid_pct
+
+    # ── Improvement 28: Temperature/Humidity Compensation ──────────────────
+    def _apply_compensation(self, rs: float) -> float:
+        """
+        Improvement 28: Compensate Rs for ambient temperature/humidity.
+
+        MQ sensor resistance changes with temperature and humidity.
+        The datasheet provides compensation curves; we use a simplified
+        linear model based on the reference calibration conditions.
+
+        Formula (simplified):
+            Rs_compensated = Rs * (1 + alpha * (T - T_ref) + beta * (H - H_ref))
+
+        Where:
+            alpha ≈ -0.005 per °C (Rs decreases with temperature)
+            beta  ≈ -0.003 per %RH (Rs decreases with humidity)
+
+        If no ambient data is available, returns Rs unchanged.
+
+        Teaching notes:
+            - This is a first-order approximation; real MQ compensation
+              curves are non-linear and gas-specific
+            - For production: use the datasheet's temperature compensation
+              graph for each specific gas
+            - DHT22 provides ±0.5°C and ±2%RH accuracy — adequate
+        """
+        if self._ambient_temp_c is None or self._ambient_humid_pct is None:
+            return rs  # No ambient data — no compensation
+
+        alpha = -0.005  # per °C
+        beta = -0.003   # per %RH
+
+        temp_factor = 1.0 + alpha * (self._ambient_temp_c - self._temp_ref)
+        humid_factor = 1.0 + beta * (self._ambient_humid_pct - self._humid_ref)
+
+        compensation = temp_factor * humid_factor
+        return rs * compensation
+
+
 class MockMQSensor(MQSensor):
     """Simulated MQ sensor for testing without hardware."""
 
@@ -329,9 +465,14 @@ class MockMQSensor(MQSensor):
         adc_raw = self._mock_adc
         voltage = (adc_raw / 1023.0) * 3.3
         rs = self._calculate_rs(voltage)
+        rs = self._apply_compensation(rs)
         ppm = self._mock_ppm
         threshold = self.SAFETY_THRESHOLDS.get(self.gas_name, 1000.0)
         alert = ppm >= threshold
+
+        # Improvement 27: Rate-of-change (mock: no trend in mock mode)
+        roc_alert = False
+        roc_ppm_per_min = 0.0
 
         return SensorReading(
             sensor_type="environmental",
@@ -346,6 +487,11 @@ class MockMQSensor(MQSensor):
                 "threshold_ppm": threshold,
                 "alert_triggered": alert,
                 "ro_kohm": self.ro,
+                "roc_ppm_per_min": roc_ppm_per_min,
+                "roc_alert": roc_alert,
+                "compensated": self._ambient_temp_c is not None,
+                "ambient_temp_c": self._ambient_temp_c,
+                "ambient_humid_pct": self._ambient_humid_pct,
             },
         )
 

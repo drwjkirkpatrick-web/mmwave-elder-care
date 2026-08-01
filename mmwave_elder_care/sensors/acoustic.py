@@ -74,6 +74,7 @@ class AcousticSensor(BaseSensor):
         self.chunk_duration_ms = chunk_duration_ms
         self._sd: Optional[Any] = None
         self._np: Optional[Any] = None
+        self._prev_magnitude: Optional[Any] = None  # Improvement 24: spectral flux
 
         # Calculate chunk size from duration
         self.chunk_samples = int(sample_rate * chunk_duration_ms / 1000.0)
@@ -93,6 +94,13 @@ class AcousticSensor(BaseSensor):
                 "spectral_rolloff_hz": "float",
                 "dominant_freq_hz": "float",
                 "is_silent": "bool",
+                # Improvement 24-26: new acoustic features
+                "spectral_flux": "float",
+                "low_band_energy": "float",
+                "mid_band_energy": "float",
+                "high_band_energy": "float",
+                "low_mid_ratio": "float",
+                "crest_factor": "float",
             },
         )
         super().__init__(metadata)
@@ -149,6 +157,7 @@ class AcousticSensor(BaseSensor):
             payload=payload,
         )
         self._last_reading = reading
+        self._prev_magnitude = reading.payload.get("_magnitude", None)
         return reading
 
     async def health_check(self) -> SensorStatus:
@@ -192,7 +201,17 @@ class AcousticSensor(BaseSensor):
 
     # ── Internal: Feature Extraction ───────────────────────────────────────
     def _extract_features(self, audio: Any) -> dict[str, Any]:
-        """Compute acoustic features from raw audio (numpy array)."""
+        """
+        Compute acoustic features from raw audio (numpy array).
+
+        IMPROVEMENTS 24-26:
+          24. Spectral flux — frame-to-frame spectral change; detects
+              sudden sound events (glass breaking, falling objects, thuds)
+          25. Band energy ratios — split spectrum into low (0-250 Hz),
+              mid (250-2000 Hz), high (2k-8 kHz) bands; classify sound type
+          26. Crest factor — peak/RMS ratio; distinguishes transient sounds
+              (claps, thuds) from sustained sounds (speech, music)
+        """
         np = self._np
         assert np is not None
 
@@ -208,6 +227,12 @@ class AcousticSensor(BaseSensor):
                 "spectral_rolloff_hz": 0.0,
                 "dominant_freq_hz": 0.0,
                 "is_silent": True,
+                "spectral_flux": 0.0,
+                "low_band_energy": 0.0,
+                "mid_band_energy": 0.0,
+                "high_band_energy": 0.0,
+                "low_mid_ratio": 0.0,
+                "crest_factor": 0.0,
             }
 
         # RMS energy in dB (relative to full-scale)
@@ -217,6 +242,11 @@ class AcousticSensor(BaseSensor):
         # Peak amplitude in dB
         peak = np.max(np.abs(samples))
         peak_db = 20.0 * math.log10(peak + 1e-12)
+
+        # ── Improvement 26: Crest factor (peak/RMS ratio) ──────────────────
+        # High crest factor (>4) = transient sound (thud, clap, glass break)
+        # Low crest factor (~1.4) = sustained sound (speech, music, noise)
+        crest_factor = float(peak / (rms + 1e-12))
 
         # Zero-crossing rate (normalized by sample count)
         zcr = np.sum(np.abs(np.diff(np.sign(samples)))) / (2.0 * n)
@@ -245,6 +275,40 @@ class AcousticSensor(BaseSensor):
         # Silence detection: RMS below -60 dBFS (tunable)
         is_silent = rms_db < -60.0
 
+        # ── Improvement 24: Spectral flux ──────────────────────────────────
+        # Measures frame-to-frame change in magnitude spectrum.
+        # High spectral flux = sudden new sound (thud, glass, gasp)
+        # Low spectral flux = continuing same sound or silence
+        #
+        # Teaching: spectral flux = sum(|mag_current - mag_previous|) / N
+        if self._prev_magnitude is not None and len(self._prev_magnitude) == len(magnitude):
+            diff = np.maximum(0, magnitude - self._prev_magnitude)
+            spectral_flux = float(np.sum(diff) / len(diff))
+        else:
+            spectral_flux = 0.0
+
+        # Store for next frame
+        self._prev_magnitude = magnitude.copy()
+
+        # ── Improvement 25: Band energy ratios ────────────────────────────
+        # Split spectrum into 3 perceptual bands:
+        #   Low (0–250 Hz):   footsteps, thuds, heartbeats, door slams
+        #   Mid (250–2000 Hz): human speech, TV dialogue, conversation
+        #   High (2k–8 kHz):  breaking glass, smoke alarms, shrieks
+        #
+        # Teaching: band energy = sum(magnitude^2) within frequency range
+        # Ratios help classify sound type without machine learning.
+        low_mask = freqs < 250.0
+        mid_mask = (freqs >= 250.0) & (freqs < 2000.0)
+        high_mask = (freqs >= 2000.0) & (freqs < 8000.0)
+
+        low_energy = float(np.sum(magnitude[low_mask] ** 2)) if np.any(low_mask) else 0.0
+        mid_energy = float(np.sum(magnitude[mid_mask] ** 2)) if np.any(mid_mask) else 0.0
+        high_energy = float(np.sum(magnitude[high_mask] ** 2)) if np.any(high_mask) else 0.0
+
+        total_energy = low_energy + mid_energy + high_energy + 1e-12
+        low_mid_ratio = low_energy / (mid_energy + 1e-12)
+
         return {
             "rms_db": float(rms_db),
             "peak_db": float(peak_db),
@@ -253,4 +317,13 @@ class AcousticSensor(BaseSensor):
             "spectral_rolloff_hz": float(spectral_rolloff),
             "dominant_freq_hz": float(dominant_freq),
             "is_silent": bool(is_silent),
+            # Improvement 24: Spectral flux
+            "spectral_flux": round(spectral_flux, 6),
+            # Improvement 25: Band energy ratios
+            "low_band_energy": round(low_energy / total_energy, 4),
+            "mid_band_energy": round(mid_energy / total_energy, 4),
+            "high_band_energy": round(high_energy / total_energy, 4),
+            "low_mid_ratio": round(low_mid_ratio, 3),
+            # Improvement 26: Crest factor
+            "crest_factor": round(crest_factor, 2),
         }

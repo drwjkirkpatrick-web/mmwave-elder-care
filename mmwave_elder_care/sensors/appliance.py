@@ -61,6 +61,12 @@ class ApplianceState:
     max_temp_c: float = 250.0
     alert_triggered: bool = False
     alert_reason: Optional[str] = None
+    # Improvement 29: Progressive timeout warning tracking
+    fifty_pct_warned: bool = False
+    seventyfive_pct_warned: bool = False
+    # Improvement 30: Temperature rate-of-change tracking
+    temp_history: list[tuple[datetime, float]] = field(default_factory=list)
+    roc_alert_sent: bool = False
 
 
 class ApplianceMonitor(BaseSensor):
@@ -224,6 +230,10 @@ class ApplianceMonitor(BaseSensor):
         """
         Update appliance state based on sensor readings.
 
+        IMPROVEMENTS 29-30:
+          29. Progressive timeout warnings at 50% and 75% of timeout
+          30. Temperature rate-of-change (dT/dt) for fire pre-detection
+
         Returns payload dict for SensorReading.
         """
         state = self._state
@@ -247,26 +257,87 @@ class ApplianceMonitor(BaseSensor):
             state.turned_off_at = None
             state.alert_triggered = False
             state.alert_reason = None
+            # Improvement 29: Reset progressive warning flags
+            state.fifty_pct_warned = False
+            state.seventyfive_pct_warned = False
+            # Improvement 30: Clear temperature history
+            state.temp_history.clear()
+            state.roc_alert_sent = False
 
         elif state.state == "on" and not is_on:
             state.state = "off"
             state.turned_off_at = now
             state.turned_on_at = None
+            state.fifty_pct_warned = False
+            state.seventyfive_pct_warned = False
+            state.temp_history.clear()
+            state.roc_alert_sent = False
 
         # Duration calculation
         duration_minutes = 0.0
         if state.state == "on" and state.turned_on_at is not None:
             duration_minutes = (now - state.turned_on_at).total_seconds() / 60.0
 
-        # Timeout check
+        # ── Improvement 29: Progressive timeout warnings ───────────────────
+        # Fire alerts at 100% only in v0.1; now warn at 50% and 75% too
+        # so family can call and remind before it becomes dangerous
+        fifty_pct_alert = False
+        seventyfive_pct_alert = False
         timeout_alert = False
-        if state.state == "on" and duration_minutes >= state.timeout_minutes:
-            if not state.alert_triggered:
-                timeout_alert = True
-                state.alert_triggered = True
-                state.alert_reason = "timeout"
 
-        # Over-temperature check
+        if state.state == "on":
+            pct = duration_minutes / state.timeout_minutes if state.timeout_minutes > 0 else 0
+
+            if pct >= 0.5 and not state.fifty_pct_warned:
+                fifty_pct_alert = True
+                state.fifty_pct_warned = True
+
+            if pct >= 0.75 and not state.seventyfive_pct_warned:
+                seventyfive_pct_alert = True
+                state.seventyfive_pct_warned = True
+
+            if duration_minutes >= state.timeout_minutes:
+                if not state.alert_triggered:
+                    timeout_alert = True
+                    state.alert_triggered = True
+                    state.alert_reason = "timeout"
+
+        # ── Improvement 30: Temperature rate-of-change for fire pre-detection ─
+        # Detect rapid temperature rise (dT/dt > threshold) as a pre-ignition
+        # indicator, alerting before the absolute temperature threshold.
+        #
+        # Teaching: dT/dt > 10°C/min is a common fire-detection criterion
+        # (heat detector rate-of-rise standard: NFPA 72)
+        roc_alert = False
+        roc_rate_per_min = 0.0
+        ROC_THRESHOLD_C_PER_MIN: float = 10.0  # NFPA 72 rate-of-rise standard
+        ROC_WINDOW_S: float = 60.0  # 1-minute window
+
+        if temp_c is not None and state.state == "on":
+            state.temp_history.append((now, temp_c))
+
+            # Prune entries outside the window
+            cutoff = now - timedelta(seconds=ROC_WINDOW_S)
+            state.temp_history = [
+                (ts, t) for ts, t in state.temp_history if ts >= cutoff
+            ]
+
+            # Compute slope if we have enough data
+            if len(state.temp_history) >= 2:
+                oldest_ts, oldest_temp = state.temp_history[0]
+                newest_ts, newest_temp = state.temp_history[-1]
+                time_delta_min = (newest_ts - oldest_ts).total_seconds() / 60.0
+
+                if time_delta_min >= 0.1:  # At least 6 seconds
+                    roc_rate_per_min = (newest_temp - oldest_temp) / time_delta_min
+                    if roc_rate_per_min >= ROC_THRESHOLD_C_PER_MIN and not state.roc_alert_sent:
+                        roc_alert = True
+                        state.roc_alert_sent = True
+                        if not state.alert_triggered:
+                            state.alert_triggered = True
+                            state.alert_reason = "rapid_temp_rise"
+
+        # Over-temperature check (original, retained)
         overtemp_alert = False
         if temp_c is not None and temp_c >= state.max_temp_c:
             if not state.alert_triggered:
@@ -288,6 +359,12 @@ class ApplianceMonitor(BaseSensor):
             "timeout_alert": timeout_alert,
             "overtemp_alert": overtemp_alert,
             "alert_reason": state.alert_reason,
+            # Improvement 29: Progressive warnings
+            "fifty_pct_warning": fifty_pct_alert,
+            "seventyfive_pct_warning": seventyfive_pct_alert,
+            # Improvement 30: Rate-of-change
+            "roc_alert": roc_alert,
+            "roc_rate_c_per_min": round(roc_rate_per_min, 2),
         }
 
     # ── Hardware Abstraction: Current Clamp ──────────────────────────────
